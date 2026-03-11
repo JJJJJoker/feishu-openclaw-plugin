@@ -19,6 +19,11 @@ import { buildCardContent, splitReasoningText, stripReasoningTags, STREAMING_ELE
 import { addTypingIndicator, removeTypingIndicator, } from "../messaging/outbound/typing.js";
 import { optimizeMarkdownStyle } from "./markdown-style.js";
 import { extractLarkApiCode, getMessageUnavailableState, isMessageUnavailable, isMessageUnavailableError, isTerminalMessageApiCode, markMessageUnavailable, } from "../messaging/message-unavailable.js";
+import { hasMentionDirectives, parseMentionBlocks, buildMentionDirective, } from "../bot-to-bot/mention-parser.js";
+import { findCoordinator, findCollaboratorByAlias, getAllowedMentionTargets, getParticipantRole, } from "../bot-to-bot/config.js";
+import { getRoundControl } from "../bot-to-bot/round-control.js";
+import { getB2BEventBus } from "../bot-to-bot/event-bus.js";
+import { buildLastRoundUserNotification } from "../bot-to-bot/prompt-builder.js";
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -64,7 +69,7 @@ function shouldUseCard(text) {
 }
 export function createFeishuReplyDispatcher(params) {
     const core = LarkClient.runtime;
-    const { cfg, agentId, chatId, replyToMessageId, accountId, replyInThread } = params;
+    const { cfg, agentId, chatId, replyToMessageId, accountId, replyInThread, b2bContext } = params;
     // Resolve account so we can read per-account config (e.g. replyMode)
     const account = getLarkAccount(cfg, accountId);
     const prefixContext = createReplyPrefixContext({ cfg, agentId });
@@ -607,6 +612,7 @@ export function createFeishuReplyDispatcher(params) {
                 return;
             }
             // ---- Static delivery ----
+            let lastSentMessageId = undefined;
             const useCard = shouldUseCard(text);
             if (useCard) {
                 // Card mode: render markdown inside an interactive card
@@ -614,7 +620,7 @@ export function createFeishuReplyDispatcher(params) {
                 params.runtime.log?.(`feishu[${account.accountId}] deliver: sending ${chunks.length} card chunks to ${chatId}`);
                 for (const chunk of chunks) {
                     try {
-                        await sendMarkdownCardFeishu({
+                        const result = await sendMarkdownCardFeishu({
                             cfg,
                             to: chatId,
                             text: chunk,
@@ -622,6 +628,7 @@ export function createFeishuReplyDispatcher(params) {
                             replyInThread,
                             accountId,
                         });
+                        lastSentMessageId = result.messageId;
                     }
                     catch (err) {
                         if (terminateDueToUnavailable("deliver.cardChunk", err)) {
@@ -638,7 +645,7 @@ export function createFeishuReplyDispatcher(params) {
                 params.runtime.log?.(`feishu[${account.accountId}] deliver: sending ${chunks.length} text chunks to ${chatId}`);
                 for (const chunk of chunks) {
                     try {
-                        await sendMessageFeishu({
+                        const result = await sendMessageFeishu({
                             cfg,
                             to: chatId,
                             text: chunk,
@@ -646,6 +653,7 @@ export function createFeishuReplyDispatcher(params) {
                             replyInThread,
                             accountId,
                         });
+                        lastSentMessageId = result.messageId;
                     }
                     catch (err) {
                         if (terminateDueToUnavailable("deliver.textChunk", err)) {
@@ -653,6 +661,21 @@ export function createFeishuReplyDispatcher(params) {
                         }
                         throw err;
                     }
+                }
+            }
+            // Handle B2B mentions after static delivery
+            if (b2bContext?.b2bConfig?.enabled) {
+                try {
+                    await handleB2BMentions(text, b2bContext, {
+                        cfg,
+                        accountId,
+                        chatId,
+                        runtime: params.runtime,
+                        sentMessageId: lastSentMessageId,
+                    });
+                }
+                catch (err) {
+                    params.runtime.log?.(`feishu[${account.accountId}]: handleB2BMentions failed: ${String(err)}`);
                 }
             }
         },
@@ -832,6 +855,36 @@ export function createFeishuReplyDispatcher(params) {
                 catch (err) {
                     params.runtime.log?.(`feishu[${account.accountId}]: final card update failed: ${String(err)}`);
                 }
+                // Handle B2B mentions after streaming card finalized
+                if (b2bContext?.b2bConfig?.enabled && completedText) {
+                    try {
+                        await handleB2BMentions(completedText, b2bContext, {
+                            cfg,
+                            accountId,
+                            chatId,
+                            runtime: params.runtime,
+                            sentMessageId: cardMessageId ?? undefined,
+                        });
+                    }
+                    catch (err) {
+                        params.runtime.log?.(`feishu[${account.accountId}]: handleB2BMentions failed: ${String(err)}`);
+                    }
+                }
+            }
+            else if (b2bContext?.b2bConfig?.enabled && completedText) {
+                // Handle B2B mentions for non-streaming-card flow (e.g., NO_REPLY case)
+                try {
+                    await handleB2BMentions(completedText, b2bContext, {
+                        cfg,
+                        accountId,
+                        chatId,
+                        runtime: params.runtime,
+                        sentMessageId: cardMessageId ?? undefined,
+                    });
+                }
+                catch (err) {
+                    params.runtime.log?.(`feishu[${account.accountId}]: handleB2BMentions failed: ${String(err)}`);
+                }
             }
             typingCallbacks.onIdle?.();
         },
@@ -977,4 +1030,108 @@ export function createFeishuReplyDispatcher(params) {
         abortCard,
     };
 }
+/**
+ * Handle B2B mentions after message delivery.
+ * Parses mention directives, checks permissions, increments rounds, and broadcasts events.
+ */
+async function handleB2BMentions(text, b2bContext, options) {
+    const { cfg, accountId: contextAccountId, chatId, runtime } = options;
+    if (!b2bContext?.b2bConfig?.enabled) {
+        return;
+    }
+    const b2bConfig = b2bContext.b2bConfig;
+    const accountId = contextAccountId;
+    const log = runtime?.log ?? console.log;
+    // Fast pre-check: has any mention directives?
+    if (!hasMentionDirectives(text)) {
+        return;
+    }
+    // Auto-mention for member bots triggered via B2B
+    const currentRole = getParticipantRole(b2bConfig, accountId);
+    if (currentRole === "member" && b2bContext.isB2BTriggered) {
+        const coordinator = findCoordinator(b2bConfig);
+        if (coordinator) {
+            text = buildMentionDirective([`#${coordinator.alias}`], text);
+            log(`feishu[${accountId}]: auto-mentioning coordinator for member reply`);
+        }
+    }
+    // Parse mention blocks
+    const { mentions } = parseMentionBlocks(text);
+    // Check mention permissions
+    const allowedTargets = getAllowedMentionTargets(b2bConfig, accountId);
+    if (!allowedTargets || allowedTargets.length === 0) {
+        log(`feishu[${accountId}]: B2B mention blocked - no allowed targets`);
+        return;
+    }
+    // Filter mentions to valid targets
+    const validMentions = mentions.filter((m) => m.aliases.some((alias) => allowedTargets.some((t) => t.alias.toLowerCase() === alias.toLowerCase())));
+    if (validMentions.length === 0) {
+        return;
+    }
+    // Process each valid mention
+    const bus = getB2BEventBus();
+    const roundCtl = getRoundControl();
+    const scopeKey = roundCtl.buildScopeKey(accountId, b2bContext.chatId, b2bContext.threadId);
+    log(`feishu[${accountId}]: processing ${validMentions.length} valid mentions`);
+    for (const mention of validMentions) {
+        log(`feishu[${accountId}]: mention block - aliases: [${mention.aliases.join(', ')}], content: "${mention.content?.slice(0, 50)}`);
+        for (const alias of mention.aliases) {
+                log(`feishu[${accountId}]: checking alias "${alias}" against collaborators: [${b2bConfig.collaborators.map(c => c.alias).join(', ')}]`);
+            const targetCollaborator = findCollaboratorByAlias(b2bConfig, alias);
+            if (!targetCollaborator) {
+                log(`feishu[${accountId}]: collaborator not found for alias: ${alias}`);
+                continue;
+            }
+            log(`feishu[${accountId}]: found collaborator "${targetCollaborator.alias}" (accountId=${targetCollaborator.accountId}, role=${targetCollaborator.role})`);
+            // Coordinator mention increments round counter
+            if (targetCollaborator.role === "coordinator") {
+                const newRound = roundCtl.increment(scopeKey);
+                log(`feishu[${accountId}]: round incremented to ${newRound}/${b2bConfig.maxRounds}`);
+                // Check round limit
+                const roundStatus = roundCtl.checkRoundLimit(scopeKey, b2bConfig.maxRounds);
+                if (roundStatus.reached) {
+                    log(`feishu[${accountId}]: round limit reached (${roundStatus.current}/${roundStatus.limit})`);
+                    // Notify user about last round
+                    const triggerUserId = roundCtl.getTriggerUser(scopeKey);
+                    if (triggerUserId) {
+                        const notification = buildLastRoundUserNotification(undefined, b2bConfig.maxRounds);
+                        try {
+                            await sendMessageFeishu({
+                                cfg,
+                                to: chatId,
+                                text: notification,
+                                replyToMessageId: options.sentMessageId,
+                                replyInThread: !!b2bContext.threadId,
+                                accountId,
+                            });
+                        }
+                        catch (err) {
+                            log(`feishu[${accountId}]: failed to send last round notification: ${String(err)}`);
+                        }
+                    }
+                    continue;
+                }
+            }
+            // Broadcast event
+            const event = {
+                sourceAccountId: accountId,
+                targetAccountId: targetCollaborator.accountId,
+                chatId: b2bContext.chatId,
+                threadId: b2bContext.threadId,
+                content: mention.content,
+                triggerUserId: b2bContext.isB2BTriggered ? undefined : roundCtl.getTriggerUser(scopeKey),
+                messageId: `b2b_${Date.now()}_${Math.random().toString(36).slice(2)}`,
+                // Use the sent message ID for replies (the message containing the B2B mention)
+                replyToMessageId: options.sentMessageId,
+                sourceAlias: getParticipantRole(b2bConfig, accountId) === "coordinator"
+                    ? findCoordinator(b2bConfig)?.alias
+                    : undefined,
+            };
+            log(`feishu[${accountId}]: broadcasting B2B event to ${targetCollaborator.accountId} (alias=${alias}), hasSubscribers=${bus.hasSubscribers(targetCollaborator.accountId)}`);
+            bus.broadcast(event);
+        }
+    }
+    log(`feishu[${accountId}]: handleB2BMentions completed, ${validMentions.length} mention(s) processed`);
+}
+//# sourceMappingURL=reply-dispatcher.js.map
 //# sourceMappingURL=reply-dispatcher.js.map

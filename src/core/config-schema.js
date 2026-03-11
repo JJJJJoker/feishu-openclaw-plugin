@@ -123,6 +123,24 @@ const DmConfigSchema = z
 })
     .optional();
 // ---------------------------------------------------------------------------
+// Bot-to-Bot collaboration schema
+// ---------------------------------------------------------------------------
+const B2BRoleEnum = z.enum(["coordinator", "member"]);
+const BotToBotCollaboratorSchema = z.object({
+    alias: z.string().min(1),
+    accountId: z.string().min(1),
+    role: B2BRoleEnum,
+    description: z.string().optional(),
+});
+const BotToBotSchema = z
+    .object({
+    enabled: z.boolean().optional(),
+    maxRounds: z.number().int().min(1).max(100).optional(),
+    collaborators: z.array(BotToBotCollaboratorSchema).min(1),
+    roundTtlMs: z.number().int().min(60000).optional(),
+})
+    .optional();
+// ---------------------------------------------------------------------------
 // Group schema
 // ---------------------------------------------------------------------------
 export const FeishuGroupSchema = z.object({
@@ -182,6 +200,7 @@ export const FeishuAccountConfigSchema = z.object({
 export const FeishuConfigSchema = FeishuAccountConfigSchema
     .extend({
     accounts: z.record(z.string(), FeishuAccountConfigSchema).optional(),
+    botToBot: BotToBotSchema,
 })
     .superRefine((data, ctx) => {
     // When dmPolicy is "open", allowFrom must contain the wildcard "*".

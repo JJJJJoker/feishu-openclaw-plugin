@@ -17,9 +17,45 @@ import { withTrace, trace, setTraceLogger } from "../core/trace.js";
 import { handleCardAction } from "../tools/auto-auth.js";
 import { enqueueFeishuChatTask, buildQueueKey, hasActiveTask, getActiveDispatcher, } from "./chat-queue.js";
 import { extractRawTextFromEvent, isLikelyAbortText } from "./abort-detect.js";
+import { getB2BEventBus, disposeB2BEventBus } from "../bot-to-bot/event-bus.js";
+import { resolveBotToBotConfig, isB2BParticipant } from "../bot-to-bot/config.js";
 // ---------------------------------------------------------------------------
 // Single-account monitor
 // ---------------------------------------------------------------------------
+/**
+ * Build a synthetic Feishu message event from a B2B event.
+ *
+ * This allows B2B messages to flow through the same message handling
+ * pipeline as regular Feishu messages.
+ */
+function buildSyntheticB2BEvent(b2bEvent, botOpenId) {
+    // b2bEvent.messageId is already in format "b2b_xxx", so use it directly
+    const syntheticMessageId = b2bEvent.messageId;
+    return {
+        message: {
+            chat_id: b2bEvent.chatId,
+            message_id: syntheticMessageId,
+            chat_type: "group",
+            message_type: "text",
+            content: JSON.stringify({ text: b2bEvent.content }),
+            create_time: String(Math.floor(Date.now() / 1000)),
+            mentions: [
+                {
+                    key: "@_user_1",
+                    id: { open_id: botOpenId },
+                    name: "bot",
+                },
+            ],
+            thread_id: b2bEvent.threadId || undefined,
+        },
+        sender: {
+            sender_id: { open_id: `b2b_${b2bEvent.sourceAccountId}` },
+            sender_type: "bot",
+        },
+        // Include the original message ID for replies
+        _b2bReplyToMessageId: b2bEvent.replyToMessageId,
+    };
+}
 /**
  * Start monitoring a single Feishu account.
  *
@@ -28,7 +64,7 @@ import { extractRawTextFromEvent, isLikelyAbortText } from "./abort-detect.js";
  * when the abort signal fires (or immediately if already aborted).
  */
 async function monitorSingleAccount(params) {
-    const { cfg, account, runtime, abortSignal } = params;
+    const { cfg, account, runtime, abortSignal, b2bEventBus } = params;
     const { accountId } = account;
     const log = runtime?.log ?? console.log;
     const error = runtime?.error ?? console.error;
@@ -55,6 +91,64 @@ async function monitorSingleAccount(params) {
     lark.messageDedup = messageDedup;
     /** Per-chat history maps (used for group-chat context window). */
     const chatHistories = new Map();
+    // ---- B2B Event Bus subscription ----
+    // Subscribe to receive B2B events targeting this account.
+    // Events are converted to synthetic Feishu messages and processed
+    // through the normal message pipeline.
+    let b2bUnsubscribe = undefined;
+    if (b2bEventBus) {
+        // Use account.config (merged feishu channel config) instead of global cfg
+        const feishuCfg = account.config;
+        log(`feishu[${accountId}]: account.config has botToBot=${!!feishuCfg?.botToBot}, keys=${Object.keys(feishuCfg || {}).join(', ')}`);
+        const b2bConfig = resolveBotToBotConfig(feishuCfg);
+        log(`feishu[${accountId}]: B2B config check - enabled=${b2bConfig?.enabled}, hasBotToBot=${!!feishuCfg?.botToBot}, isParticipant=${b2bConfig ? isB2BParticipant(b2bConfig, accountId) : false}`);
+        log(`feishu[${accountId}]: B2B collaborators: [${b2bConfig?.collaborators?.map(c => c.alias).join(', ')}]`);
+        if (b2bConfig?.enabled === true && isB2BParticipant(b2bConfig, accountId)) {
+            b2bUnsubscribe = b2bEventBus.subscribe(accountId, (b2bEvent) => {
+                const syntheticEvent = buildSyntheticB2BEvent(b2bEvent, lark.botOpenId);
+                const msgId = syntheticEvent.message.message_id;
+                const chatId = syntheticEvent.message.chat_id;
+                const threadId = syntheticEvent.message.thread_id || undefined;
+                log(`feishu[${accountId}]: received B2B event from ${b2bEvent.sourceAlias}, dispatching to chat ${chatId}`);
+                const { status } = enqueueFeishuChatTask({
+                    accountId,
+                    chatId,
+                    threadId,
+                    task: async () => {
+                        try {
+                            await withTrace({
+                                messageId: msgId,
+                                chatId,
+                                accountId,
+                                startTime: Date.now(),
+                                senderOpenId: syntheticEvent.sender?.sender_id?.open_id || "",
+                                httpHeaders: account.extra?.httpHeaders,
+                                chatType: "group",
+                                threadId,
+                            }, () => handleFeishuMessage({
+                                cfg,
+                                event: syntheticEvent,
+                                botOpenId: lark.botOpenId,
+                                runtime,
+                                chatHistories,
+                                accountId,
+                                forceMention: true,
+                                skipTyping: true,
+                                b2bTriggered: true,
+                                // Use the original message ID for replies
+                                replyToMessageId: syntheticEvent._b2bReplyToMessageId,
+                            }));
+                        }
+                        catch (err) {
+                            error(`feishu[${accountId}]: error handling B2B message: ${String(err)}`);
+                        }
+                    },
+                });
+                log(`feishu[${accountId}]: B2B message ${msgId} in chat ${chatId}${threadId ? ` thread ${threadId}` : ""} — ${status}`);
+            });
+            log(`feishu[${accountId}]: subscribed to B2B Event Bus`);
+        }
+    }
     await lark.startWS({
         handlers: {
             "im.message.receive_v1": async (data) => {
@@ -196,6 +290,11 @@ async function monitorSingleAccount(params) {
     log(`feishu[${accountId}]: bot open_id resolved: ${lark.botOpenId ?? "unknown"}`);
     log(`feishu[${accountId}]: WebSocket client started`);
     trace.info(`websocket started for account ${accountId}`);
+    // Unsubscribe from B2B Event Bus when monitor stops
+    if (b2bUnsubscribe) {
+        b2bUnsubscribe();
+        log(`feishu[${accountId}]: unsubscribed from B2B Event Bus`);
+    }
 }
 // ---------------------------------------------------------------------------
 // Public API
@@ -210,6 +309,9 @@ export async function monitorFeishuProvider(opts = {}) {
         throw new Error("Config is required for Feishu monitor");
     }
     const log = opts.runtime?.log ?? console.log;
+    // Create B2B Event Bus singleton for cross-account communication
+    const b2bEventBus = getB2BEventBus();
+    log(`feishu: B2B Event Bus subscribed accounts: [${b2bEventBus.getSubscribedAccountIds().join(', ')}]`);
     // Single-account mode.
     if (opts.accountId) {
         const account = getLarkAccount(cfg, opts.accountId);
@@ -221,6 +323,7 @@ export async function monitorFeishuProvider(opts = {}) {
             account,
             runtime: opts.runtime,
             abortSignal: opts.abortSignal,
+            b2bEventBus,
         });
     }
     // Multi-account mode: start all enabled accounts in parallel.
@@ -234,6 +337,7 @@ export async function monitorFeishuProvider(opts = {}) {
         account,
         runtime: opts.runtime,
         abortSignal: opts.abortSignal,
+        b2bEventBus,
     })));
 }
 /**
@@ -247,6 +351,8 @@ export function stopFeishuMonitor(accountId) {
     }
     else {
         LarkClient.clearCache();
+        // Dispose B2B Event Bus when stopping all accounts
+        disposeB2BEventBus();
     }
 }
 //# sourceMappingURL=monitor.js.map

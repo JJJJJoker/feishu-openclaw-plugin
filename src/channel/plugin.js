@@ -160,6 +160,28 @@ export const feishuPlugin = {
                     type: "string",
                     enum: ["off", "own", "all"],
                 },
+                botToBot: {
+                    type: "object",
+                    properties: {
+                        enabled: { type: "boolean" },
+                        maxRounds: { type: "integer", minimum: 1, maximum: 100 },
+                        roundTtlMs: { type: "integer", minimum: 60000 },
+                        collaborators: {
+                            type: "array",
+                            items: {
+                                type: "object",
+                                required: ["alias", "accountId", "role"],
+                                properties: {
+                                    alias: { type: "string", minLength: 1 },
+                                    accountId: { type: "string", minLength: 1 },
+                                    role: { type: "string", enum: ["coordinator", "member"] },
+                                    description: { type: "string" },
+                                },
+                            },
+                            minItems: 1,
+                        },
+                    },
+                },
                 accounts: {
                     type: "object",
                     additionalProperties: {

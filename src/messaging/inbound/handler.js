@@ -23,6 +23,8 @@ import { checkMessageGate, readFeishuAllowFromStore } from "./gate.js";
 import { dispatchToAgent } from "./dispatch.js";
 import { resolveFeishuGroupConfig } from "./policy.js";
 import { threadScopedKey } from "../../channel/chat-queue.js";
+import { getRoundControl } from "../../bot-to-bot/round-control.js";
+import { resolveBotToBotConfig } from "../../bot-to-bot/config.js";
 // ---------------------------------------------------------------------------
 // Backward-compat re-export
 // ---------------------------------------------------------------------------
@@ -32,7 +34,7 @@ export { parseMessageEvent as parseFeishuMessageEvent } from "./parse.js";
 // Public: handle inbound message
 // ---------------------------------------------------------------------------
 export async function handleFeishuMessage(params) {
-    const { cfg, event, botOpenId, runtime, chatHistories, accountId, replyToMessageId, forceMention, skipTyping } = params;
+    const { cfg, event, botOpenId, runtime, chatHistories, accountId, replyToMessageId, forceMention, skipTyping, b2bTriggered } = params;
     // 1. Account resolution
     const account = getLarkAccount(cfg, accountId);
     const feishuCfg = account.config;
@@ -74,6 +76,18 @@ export async function handleFeishuMessage(params) {
             });
         }
         return;
+    }
+    // 4b. Reset round control for new user messages (not B2B triggered)
+    // This ensures each user conversation starts fresh
+    if (!b2bTriggered) {
+        const b2bConfig = resolveBotToBotConfig(feishuCfg);
+        if (b2bConfig?.enabled) {
+            const roundCtl = getRoundControl();
+            const scopeKey = roundCtl.buildScopeKey(account.accountId, ctx.chatId, ctx.threadId);
+            roundCtl.reset(scopeKey);
+            roundCtl.setTriggerUser(scopeKey, ctx.senderId);
+            trace.info(`reset round control for new user message (scopeKey=${scopeKey})`);
+        }
     }
     // 5. Batch pre-warm user name cache (sender + mentions)
     await prefetchUserNames({ ctx, account, log });
@@ -164,6 +178,7 @@ export async function handleFeishuMessage(params) {
             groupConfig,
             defaultGroupConfig,
             skipTyping,
+            b2bTriggered,
         });
     }
     catch (err) {

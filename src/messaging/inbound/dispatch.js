@@ -17,6 +17,9 @@ import { mentionedBot, nonBotMentions } from "./mention.js";
 import { buildQueueKey, threadScopedKey, registerActiveDispatcher, unregisterActiveDispatcher, } from "../../channel/chat-queue.js";
 import { isLikelyAbortText } from "../../channel/abort-detect.js";
 import { isThreadCapableGroup } from "../../core/chat-info-cache.js";
+import { resolveBotToBotConfig, isB2BParticipant, getParticipantRole } from "../../bot-to-bot/config.js";
+import { buildB2BSystemPrompt } from "../../bot-to-bot/prompt-builder.js";
+import { getRoundControl } from "../../bot-to-bot/round-control.js";
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -369,7 +372,7 @@ async function dispatchSystemCommand(dc, ctxPayload, suppressReply = false) {
  * system-command path — command handlers don't consume history context,
  * so the entries should be preserved for the next normal message.
  */
-async function dispatchNormalMessage(dc, ctxPayload, chatHistories, historyKey, historyLimit, replyToMessageId, skillFilter, skipTyping) {
+async function dispatchNormalMessage(dc, ctxPayload, chatHistories, historyKey, historyLimit, replyToMessageId, skillFilter, skipTyping, b2bContext) {
     // Abort messages should never create streaming cards — dispatch via the
     // plain-text system-command path so the SDK's abort handler can reply
     // without touching CardKit.
@@ -389,6 +392,7 @@ async function dispatchNormalMessage(dc, ctxPayload, chatHistories, historyKey, 
         chatType: dc.ctx.chatType,
         skipTyping,
         replyInThread: dc.isThread,
+        b2bContext,
     });
     // Create an AbortController so the abort fast-path can cancel the
     // underlying LLM request (not just the streaming card UI).
@@ -482,14 +486,73 @@ export async function dispatchToAgent(params) {
         : undefined;
     // 7. Build inbound context payload
     const isBareNewOrReset = /^\/(?:new|reset)\s*$/i.test((params.ctx.content ?? "").trim());
-    const groupSystemPrompt = dc.isGroup
+    // 7b. Build B2B context and system prompt
+    const feishuCfg = dc.account.config;
+    const b2bConfig = resolveBotToBotConfig(feishuCfg);
+    dc.log(`feishu[${dc.account.accountId}]: B2B config resolved: enabled=${b2bConfig?.enabled}, hasBotToBot=${!!feishuCfg?.botToBot}`);
+    if (b2bConfig) {
+        dc.log(`feishu[${dc.account.accountId}]: B2B collaborators: ${b2bConfig.collaborators?.map(c => `${c.alias}(${c.accountId}, ${c.role})`).join(", ")}`);
+    }
+    const b2bEnabled = b2bConfig?.enabled === true && isB2BParticipant(b2bConfig, dc.account.accountId);
+    const role = b2bConfig ? getParticipantRole(b2bConfig, dc.account.accountId) : undefined;
+    const isCoordinator = role === "coordinator";
+    const isMember = role === "member";
+    const isB2BTriggered = params.b2bTriggered === true;
+    dc.log(`feishu[${dc.account.accountId}]: B2B enabled=${b2bEnabled}, isGroup=${dc.isGroup}, role=${role}, isB2BTriggered=${isB2BTriggered}`);
+    let b2bContext = undefined;
+    let b2bSystemPrompt = undefined;
+    // Only inject B2B prompt for:
+    // 1. Coordinator in group chat (can initiate B2B)
+    // 2. Member that is B2B triggered (mentioned by coordinator)
+    const shouldInjectB2BPrompt = b2bEnabled && dc.isGroup && (isCoordinator || (isMember && isB2BTriggered));
+    if (shouldInjectB2BPrompt) {
+        const roundCtl = getRoundControl();
+        const scopeKey = roundCtl.buildScopeKey(dc.account.accountId, dc.ctx.chatId, dc.ctx.threadId);
+        const roundStatus = roundCtl.checkRoundLimit(scopeKey, b2bConfig.maxRounds);
+        b2bContext = {
+            b2bConfig,
+            accountId: dc.account.accountId,
+            chatId: dc.ctx.chatId,
+            threadId: dc.ctx.threadId,
+            cfg: dc.cfg,
+            isB2BTriggered: params.b2bTriggered === true,
+            // Include the original message ID for B2B replies
+            replyToMessageId: dc.ctx.messageId,
+        };
+        b2bSystemPrompt = buildB2BSystemPrompt({
+            b2bConfig,
+            accountId: dc.account.accountId,
+            roundInfo: {
+                current: roundStatus.current,
+                limit: roundStatus.limit,
+                remaining: roundStatus.remaining,
+                isLastRound: roundCtl.isLastRound(scopeKey, b2bConfig.maxRounds),
+            },
+        });
+        dc.log(`feishu[${dc.account.accountId}]: B2B system prompt built: length=${b2bSystemPrompt?.length ?? 0}`);
+        trace.info(`B2B enabled for account ${dc.account.accountId}, round ${roundStatus.current}/${roundStatus.limit}`);
+    }
+    let groupSystemPrompt = dc.isGroup
         ? params.groupConfig?.systemPrompt?.trim()
             || params.defaultGroupConfig?.systemPrompt?.trim()
             || undefined
         : undefined;
+    // Inject B2B system prompt
+    if (b2bSystemPrompt) {
+        groupSystemPrompt = groupSystemPrompt
+            ? `${groupSystemPrompt}\n\n${b2bSystemPrompt}`
+            : b2bSystemPrompt;
+    }
+    // Inject B2B prompt directly into bodyForAgent for AI to see
+    const finalBodyForAgent = b2bSystemPrompt
+        ? `${b2bSystemPrompt}\n\n---\n\n${bodyForAgent}`
+        : bodyForAgent;
+    if (b2bSystemPrompt) {
+        dc.log(`feishu[${dc.account.accountId}]: B2B prompt injected into BodyForAgent, total length=${finalBodyForAgent.length}`);
+    }
     const ctxPayload = buildInboundPayload(dc, {
         body: combinedBody,
-        bodyForAgent,
+        bodyForAgent: finalBodyForAgent,
         rawBody: params.ctx.content,
         commandBody: params.ctx.content,
         senderName: params.ctx.senderName ?? params.ctx.senderId,
@@ -518,7 +581,7 @@ export async function dispatchToAgent(params) {
         // System commands intentionally skip history cleanup — command handlers
         // don't consume history context, so entries are preserved for the next
         // normal message.
-        await dispatchNormalMessage(dc, ctxPayload, params.chatHistories, historyKey, params.historyLimit, params.replyToMessageId, skillFilter, params.skipTyping);
+        await dispatchNormalMessage(dc, ctxPayload, params.chatHistories, historyKey, params.historyLimit, params.replyToMessageId, skillFilter, params.skipTyping, b2bContext);
     }
 }
 //# sourceMappingURL=dispatch.js.map
